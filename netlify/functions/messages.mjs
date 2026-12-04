@@ -129,23 +129,24 @@ async function listConversations() {
   const watch = (await getStore({ name: "prg-inbox-watch", consistency: "strong" }).get("state-v2", { type: "json" }).catch(() => null)) || {};
   const watched = { ...(watch.seen || {}), ...(watch.acked || {}) };
 
-  // Two lookups: the 100 most recent conversations, plus the 100 most recent where the customer wrote last.
-  // (Email blasts touch thousands of conversations at once and would otherwise push older replies out.)
-  const q = `/conversations/search?locationId=${LOCATION_ID}&sortBy=last_message_date&sort=desc&limit=100`;
-  const [recent, inboundOnly] = await Promise.all([ghl(q), ghl(`${q}&lastMessageDirection=inbound`)]);
-  if (!recent.ok) throw new Error(`Could not reach the inbox (${recent.status}).`);
+  // Only conversations where a CUSTOMER wrote in. Outgoing messages (blasts, campaign emails, our auto-replies)
+  // never decide who is on this list, so a blast can't push a real customer off it.
+  // Source 1: the 100 conversations where the customer wrote last.
+  const q = `/conversations/search?locationId=${LOCATION_ID}&sortBy=last_message_date&sort=desc&limit=100&lastMessageDirection=inbound`;
+  const inboundOnly = await ghl(q);
+  if (!inboundOnly.ok) throw new Error(`Could not reach the inbox (${inboundOnly.status}).`);
   const byId = new Map();
-  for (const c of [...(recent.j.conversations || []), ...((inboundOnly.ok && inboundOnly.j.conversations) || [])]) if (c && c.id && !byId.has(c.id)) byId.set(c.id, c);
+  for (const c of inboundOnly.j.conversations || []) if (c && c.id && !byId.has(c.id)) byId.set(c.id, c);
 
-  // Customers we already know wrote in (seen by the text-alert watcher, or listed here before) must not drop off
-  // just because a text blast or our own auto-reply pushed their conversation out of the two lookups above.
-  // Fetch those directly (customer activity in the last 45 days, newest first, capped to keep it fast).
+  // Source 2: customers we know wrote in even if we sent something after (an auto-reply, a blast):
+  // every text/chat the text-alert watcher saw, plus anyone listed here before.
+  // Fetched directly (customer activity in the last 45 days, newest first, capped to keep it fast).
   const cutoff = Date.now() - 45 * 24 * 60 * 60 * 1000;
   const activity = {};
   for (const [id, t] of Object.entries(known)) activity[id] = Math.max(activity[id] || 0, Number(t) || 0);
   for (const [id, t] of Object.entries(watch.seen || {})) activity[id] = Math.max(activity[id] || 0, Number(t) || 0);
   const missing = Object.entries(activity).filter(([id, t]) => t >= cutoff && !byId.has(id))
-    .sort((a, b) => b[1] - a[1]).slice(0, 25).map(([id]) => id);
+    .sort((a, b) => b[1] - a[1]).slice(0, 35).map(([id]) => id);
   const extra = await Promise.all(missing.map(async (id) => {
     const r = await ghl(`/conversations/${encodeURIComponent(id)}`).catch(() => null);
     const c = r && r.ok ? (r.j.conversation || r.j) : null;

@@ -137,13 +137,42 @@ async function listConversations() {
   const byId = new Map();
   for (const c of [...(recent.j.conversations || []), ...((inboundOnly.ok && inboundOnly.j.conversations) || [])]) if (c && c.id && !byId.has(c.id)) byId.set(c.id, c);
 
+  // Customers we already know wrote in (seen by the text-alert watcher, or listed here before) must not drop off
+  // just because a text blast or our own auto-reply pushed their conversation out of the two lookups above.
+  // Fetch those directly (customer activity in the last 45 days, newest first, capped to keep it fast).
+  const cutoff = Date.now() - 45 * 24 * 60 * 60 * 1000;
+  const activity = {};
+  for (const [id, t] of Object.entries(known)) activity[id] = Math.max(activity[id] || 0, Number(t) || 0);
+  for (const [id, t] of Object.entries(watch.seen || {})) activity[id] = Math.max(activity[id] || 0, Number(t) || 0);
+  const missing = Object.entries(activity).filter(([id, t]) => t >= cutoff && !byId.has(id))
+    .sort((a, b) => b[1] - a[1]).slice(0, 25).map(([id]) => id);
+  const extra = await Promise.all(missing.map(async (id) => {
+    const r = await ghl(`/conversations/${encodeURIComponent(id)}`).catch(() => null);
+    const c = r && r.ok ? (r.j.conversation || r.j) : null;
+    if (!c) return null;
+    c.id = c.id || id;
+    if (!c.fullName && !c.contactName && c.contactId) {
+      const info = await contactInfo(c).catch(() => null);
+      if (info) { c.fullName = info.name; c.phone = c.phone || info.phone; c.email = c.email || info.email; }
+    }
+    return c;
+  }));
+  for (const c of extra) if (c && c.id && !byId.has(c.id)) byId.set(c.id, c);
+
+  // Rank by when the CUSTOMER last wrote, not by our last outgoing message (blasts and auto-replies move that).
+  const custAt = (c) => {
+    const inbound = String(c.lastMessageDirection || "").toLowerCase() === "inbound";
+    return Math.max(activity[c.id] || 0, (watch.seen || {})[c.id] || 0, inbound ? ts(c.lastMessageDate) : 0);
+  };
   const candidates = [...byId.values()].filter((c) => {
     if (!c.phone && !c.email) return false;
     if (c.phone && hiddenPhone(c.phone)) return false;
     if ((c.tags || []).some((t) => /internal notifications/i.test(t))) return false;
     const inbound = String(c.lastMessageDirection || "").toLowerCase() === "inbound";
+    // Their latest word was STOP: skip now so opt-outs never crowd real customers out of the list.
+    if (inbound && STOPWORD.test(String(c.lastMessageBody || ""))) return false;
     return known[c.id] || watched[c.id] || (inbound && SHOWN.test(c.lastMessageType || ""));
-  }).sort((a, b) => ts(b.lastMessageDate) - ts(a.lastMessageDate)).slice(0, 40);
+  }).sort((a, b) => custAt(b) - custAt(a) || ts(b.lastMessageDate) - ts(a.lastMessageDate)).slice(0, 45);
 
   const checked = await Promise.all(candidates.map(async (c) => {
     try { return { c, t: await textsFor(c.id, sentMap[c.id]) }; } catch (_) { return null; }
